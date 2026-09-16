@@ -249,70 +249,10 @@ AccessPolicies control what resource types a user can access and what operations
 
 ### Recommended AccessPolicy for clinicians (56 types)
 
-```json
-{
-  "resourceType": "AccessPolicy",
-  "name": "Practitioner - Clinical Access",
-  "resource": [
-    {"resourceType": "Patient"},
-    {"resourceType": "Practitioner"},
-    {"resourceType": "PractitionerRole"},
-    {"resourceType": " "Organization"},
-    {"resourceType": "Location"},
-    {"resourceType": "Encounter"},
-    {"resourceType": "Observation"},
-    {"resourceType": "Condition"},
-    {"resourceType": "MedicationRequest"},
-    {"resourceType": "Medication"},
-    {"resourceType": "MedicationStatement"},
-    {"resourceType": "DiagnosticReport"},
-    {"resourceType": "Procedure"},
-    {"resourceType": "AllergyIntolerance"},
-    {"resourceType": "CarePlan"},
-    {"resourceType": "CareTeam"},
-    {"resourceType": "DocumentReference"},
-    {"resourceType": "Binary"},
-    {"resourceType": "Task"},
-    {"resourceType": "Questionnaire"},
-    {"resourceType": "QuestionnaireResponse"},
-    {"resourceType": "PlanDefinition"},
-    {"resourceType": "ActivityDefinition"},
-    {"resourceType": "ServiceRequest"},
-    {"resourceType": "Appointment"},
-    {"resourceType": "Schedule"},
-    {"resourceType": "Slot"},
-    {"resourceType": "Communication"},
-    {"resourceType": "Flag"},
-    {"resourceType": "List"},
-    {"resourceType": "Bundle"},
-    {"resourceType": "Composition"},
-    {"resourceType": "Immunization"},
-    {"resourceType": "Specimen"},
-    {"resourceType": "BodyStructure"},
-    {"resourceType": "Device"},
-    {"resourceType": "Media"},
-    {"resourceType": "NutritionOrder"},
-    {"resourceType": "Goal"},
-    {"resourceType": "RiskAssessment"},
-    {"resourceType": "ClinicalImpression"},
-    {"resourceType": "EpisodeOfCare"},
-    {"resourceType": "ReferralRequest"},
-    {"resourceType": "SupplyRequest"},
-    {"resourceType": "GuidanceResponse"},
-    {"resourceType": "Mapping"},
-    {"resourceType": "Bot"},
-    {"resourceType": "Subscription"},
-    {"resourceType": "StructureDefinition"},
-    {"resourceType": "ValueSet"},
-    {"resourceType": "CodeSystem"},
-    {"resourceType": "ConceptMap"},
-    {"resourceType": "SearchParameter"},
-    {"resourceType": "OperationDefinition"},
-    {"resourceType": "ChargeItemDefinition"},
-    {"resourceType": "ExplanationOfBenefit"}
-  ]
-}
-```
+The full clinician policy — 56 resource types, Patient through
+ExplanationOfBenefit — lives in **`access-policy-clinical.json`**, ready to
+POST to `/fhir/R4/AccessPolicy`. The 10-type example above shows the shape;
+the file is the complete recommended document.
 
 ## Inviting Users
 
@@ -411,141 +351,40 @@ The Provider app uses **PKCE OAuth2 flow** — no ClientApplication or client se
 
 ### Project-scoped users in Provider App
 
-Project-scoped practitioners need their project ID included in the login request. The Provider app should handle this automatically if the user's ProjectMembership is properly configured, but if login fails with "User not found", check that:
+Project-scoped practitioners need their project ID included in the login request, and the Provider app does **not** pass it by default — the `startLogin` patch adds it (see `provider-app-login.md`). If login fails with "User not found", check that:
 1. The user has a ProjectMembership with a valid profile
 2. The AccessPolicy attached to the membership is correct
 3. The user is project-scoped (`project` field is set on the User resource)
 
 ## Provider App Self-Hosted Login
 
-### The Three Login Gotchas
+The Provider app login fails for **three independent reasons** — fix all
+that apply:
 
-Self-hosted Provider app login fails for **three** distinct reasons that all need to be fixed:
+1. **Project-scoped users need `projectId` in the login request**, and the
+   Provider app does not pass it through by default (the JS bundle must be
+   patched).
+2. **`MEDPLUM_CLIENT_ID` should be EMPTY** — if set, the app uses the OAuth2
+   authorization-code flow and the ClientApplication's `redirectUri` must
+   match exactly what the app sends, or token exchange fails with
+   "Invalid client".
+3. **Nginx must proxy `/oauth2/` to the Medplum server** — otherwise the
+   PKCE token exchange hits the Medplum App (port 3000) and returns
+   405 Not Allowed.
 
-#### 1. Project-scoped users need `projectId` in the login request — and it's NOT passed through
-
-Project-scoped users (practitioners, patients) **require** `projectId` in the `/auth/login` request. The Provider app reads `projectId` from `window.location.search` (URL `?project=` param) via `useSearchParams()`, NOT from the MedplumClient constructor config (`MEDPLUM_PROJECT_ID` env var).
-
-**Why the URL redirect script alone doesn't work**: The Provider app's MedplumClient has `onUnauthenticated: () => window.location.href = '/'` which fires when no active session is found, redirecting to `/` and **stripping all query parameters including `?project=`**. Even `window.history.replaceState()` (which updates the URL without navigation) doesn't survive this — by the time the sign-in form reads the URL params, `onUnauthenticated` has already redirected.
-
-**The real fix**: Patch the Provider app's JS bundle to make `startLogin()` include `projectId` from the constructor config as a fallback. This way, even if URL params are lost, the project ID is always in the login request.
-
-In the Provider app's entrypoint script, add this `sed` patch (runs after Vite placeholder substitution):
-
-```bash
-# Patch startLogin to include projectId from constructor config as fallback
-if [ -n "$MEDPLUM_PROJECT_ID" ]; then
-  sed -i 's|clientId:e.clientId??this.clientId,scope:e.scope|clientId:e.clientId??this.clientId,projectId:e.projectId??this.options.projectId,scope:e.scope|' /usr/share/nginx/html/assets/*.js
-fi
-```
-
-This changes `startLogin` from:
-```javascript
-startLogin(e,t){return this.post('auth/login',{...await this.ensureCodeChallenge(e),clientId:e.clientId??this.clientId,scope:e.scope},void 0,t)}
-```
-To:
-```javascript
-startLogin(e,t){return this.post('auth/login',{...await this.ensureCodeChallenge(e),clientId:e.clientId??this.clientId,projectId:e.projectId??this.options.projectId,scope:e.scope},void 0,t)}
-```
-
-Now `projectId` falls back to `this.options.projectId` (the `MEDPLUM_PROJECT_ID` env var baked into the constructor) when not passed from the URL.
-
-**Optional URL redirect script**: You can also inject a `<script>` as the **first element in `<head>`** of `index.html` to add `?project=<projectId>` to the URL for bookmarkability:
-
-```html
-<script>
-if (!new URLSearchParams(window.location.search).get('project')) {
-  var u = new URL(window.location);
-  u.searchParams.set('project', 'YOUR_PROJECT_ID');
-  window.location.replace(u.toString()); // use location.replace, NOT replaceState
-}
-</script>
-```
-
-⚠️ Use `window.location.replace()` (full page reload), NOT `window.history.replaceState()` — `replaceState` updates the URL bar but the `onUnauthenticated` redirect strips query params before React can read them.
-
-⚠️ The redirect script alone is NOT sufficient — you also need the JS bundle patch. The redirect helps with UX (bookmarkable URL), but the `startLogin` patch ensures `projectId` is always included in the login request regardless of URL state.
-
-#### 2. MEDPLUM_CLIENT_ID should be EMPTY
-
-If `MEDPLUM_CLIENT_ID` is set, the Provider app uses **OAuth2 authorization-code flow**, which requires:
-- A ClientApplication resource with matching `redirectUri`
-- The `redirectUri` registered on the ClientApplication must match what the app sends
-
-The Provider app sends `window.location.origin` as `redirect_uri` (e.g., `http://<your-server-ip>:3001`), but if the ClientApplication has `redirectUri` set to `http://<your-server-ip>:3001/oauth2/callback`, they **don't match** → "Invalid client" error on token exchange.
-
-**Fix**: Set `MEDPLUM_CLIENT_ID=` (empty) in the Provider app's environment. Without it, the app uses **direct email/password login with PKCE** — simpler and works without client validation.
-
-If you must use a ClientApplication (e.g., for `pkceOptional: true`), ensure its `redirectUri` matches what the Provider app sends.
-
-#### 3. Nginx must proxy `/oauth2/` to the Medplum server
-
-The Provider app's `MEDPLUM_BASE_URL` points to the nginx reverse proxy (e.g., `http://<your-server-ip>/`). When the app exchanges the PKCE auth code for a token, it calls `POST /oauth2/token` against this URL.
-
-If nginx doesn't have a `/oauth2/` location block, the request falls through to the catch-all `/` → proxied to the Medplum App (port 3000) → **405 Not Allowed**.
-
-**Fix**: Add `/oauth2/` to your nginx config:
-
-```nginx
-location /oauth2/ {
-    proxy_pass http://localhost:8103;
-    proxy_http_version 1.1;
-    proxy_set_header Host $host;
-    proxy_set_header X-Real-IP $remote_addr;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto $scheme;
-}
-```
+Full diagnosis, the `startLogin` JS-bundle patch (sed command + before/after
+code), and the optional URL-redirect script: **read `provider-app-login.md`**
+whenever a Provider app login fails or when building the Provider app image.
 
 ### Provider App Deployment Checklist
 
 1. ✅ Build Provider app Docker image with correct `MEDPLUM_BASE_URL` (pointing to Medplum **server**, not Provider app itself)
 2. ✅ Set `MEDPLUM_CLIENT_ID=` (empty) in docker-compose env vars
 3. ✅ Set `MEDPLUM_PROJECT_ID` to your project ID (used by the startLogin patch)
-4. ✅ Patch `startLogin` in JS bundle to include `projectId:e.projectId??this.options.projectId` fallback
-5. ✅ Add `/oauth2/` location block to nginx reverse proxy config
+4. ✅ Patch `startLogin` in JS bundle to include `projectId:e.projectId??this.options.projectId` fallback (see provider-app-login.md)
+5. ✅ Add `/oauth2/` location block to nginx reverse proxy config (see provider-app-login.md)
 6. ✅ Set `Practitioner.active = true` for all practitioners
 7. ✅ Test login for both super-admin and project-scoped users
-
-### MedplumClient does NOT pass projectId to login by default
-
-The `MedplumClient` constructor accepts `{baseUrl, clientId, projectId}` but the `startLogin` method does NOT include `projectId` from the constructor config. It only sends `projectId` if explicitly passed in the login input object. The Provider app reads `projectId` from URL `?project=` params via `useSearchParams()`, but this can be lost due to the `onUnauthenticated` redirect.
-
-The patch adds `projectId:e.projectId??this.options.projectId` to `startLogin`, ensuring the constructor config's `projectId` (from `MEDPLUM_PROJECT_ID` env var) is always included as a fallback.
-
-### How the Provider app's startLogin works
-
-**Before patch** (original):
-```javascript
-// Simplified from the Provider app JS bundle:
-startLogin(input) {
-  return this.post('auth/login', {
-    ...await this.ensureCodeChallenge(input),  // adds PKCE params
-    clientId: input.clientId ?? this.clientId,  // uses instance clientId if not provided
-    scope: input.scope                           // always 'openid'
-  });
-}
-```
-
-**After patch** (with projectId fallback):
-```javascript
-startLogin(input) {
-  return this.post('auth/login', {
-    ...await this.ensureCodeChallenge(input),  // adds PKCE params
-    clientId: input.clientId ?? this.clientId,  // uses instance clientId if not provided
-    projectId: input.projectId ?? this.options.projectId,  // FALLBACK to constructor config
-    scope: input.scope                           // always 'openid'
-  });
-}
-```
-
-When `clientId` is empty, the login proceeds as email/password + PKCE without OAuth2 client validation.
-
-### ⚠️ Why URL redirect scripts alone don't work
-
-The Provider app's MedplumClient has `onUnauthenticated: () => window.location.href = '/'`. When no active session is found, this fires and redirects to `/` — **stripping all query parameters including `?project=`**. Even a `window.history.replaceState()` in `<head>` (before React loads) gets overridden by this redirect. The only reliable fix is patching `startLogin` in the JS bundle to always include `projectId`.
-
-A `window.location.replace()` redirect script is useful for UX (bookmarkable URL with `?project=`), but the JS bundle patch is the actual fix that ensures `projectId` reaches the login API call.
 
 ## ⚠️ Hard-Learned Pitfalls
 
@@ -559,50 +398,35 @@ Medplum maintains **indexed columns** (`__version`, `___securitySort`, `___tagSo
 **Always use the FHIR API** for creating/updating resources. If you must touch the DB, you must:
 1. Update ALL indexed columns correctly
 2. Run "Rebuild Resources" + "Reindex Resources" from Super Admin (`/admin/super`)
-3. Flush Redis: `docker exec medplum-redis-1 redis-cli -a YOUR_PASSWORD FLUSHALL`
+3. Flush Redis: `docker exec medplum-redis-1 redis-cli -a YOUR_PASSWORD FLUSHALL` (breaks auth — see pitfall #2; last-resort repair step only)
 4. Restart the Medplum server
 
-### 2. Redis flushes can break auth
+### 2. Never FLUSHALL Redis in production — it breaks auth
 
-The Medplum server stores JWT signing keys in PostgreSQL but caches them in Redis. After a Redis FLUSHALL:
-- The server regenerates **temporary signing keys** (you'll see "Generating temporary signing key" in logs)
-- Existing auth tokens become invalid
-- You must re-login to get new tokens
-- The temporary key is lost on every restart, so tokens don't survive server restarts after a Redis flush
+The Medplum server stores JWT signing keys in PostgreSQL but caches them in Redis. A Redis FLUSHALL makes the server generate **temporary signing keys** ("Generating temporary signing key" in logs): existing tokens become invalid, you must re-login, the temporary key is lost on every restart, and storage URLs (for binary resources) stop working. If you see that log line, restart the server after Redis is clean, then re-login to get fresh tokens.
 
-### 3. Never FLUSHALL Redis in production
+This is why routine cleanup uses `DEL` for specific keys, or lets TTL-based expiration handle it. The one sanctioned flush is the DB-repair sequence in pitfall #1 — there it is required, but expect the auth breakage above.
 
-Redis holds session state, signing keys, and cached resources. FLUSHALL destroys all of this. Use `DEL` for specific keys if needed, or let TTL-based expiration handle cleanup.
-
-### 4. AccessPolicy circular dependency
+### 3. AccessPolicy circular dependency
 
 If an AccessPolicy restricts writes to AccessPolicy resources (or Project, User, etc.), you can get locked out:
 - The admin's own AccessPolicy may block them from editing AccessPolicies
 - Workaround: Super Admin can bypass AccessPolicy checks
 - Fix: Use direct DB updates (see pitfall #1) + reindex, or use the Super Admin context
 
-### 5. Project-scoped user login requires projectId
+### 4. Project-scoped user login requires projectId
 
-If you invite a practitioner with `scope: 'project'`, they must include `projectId` in their login request. The Provider app should handle this, but raw API calls need:
+If you invite a practitioner with `scope: 'project'`, they must include `projectId` in their login request (see "Auth Model" above):
 ```bash
 curl -X POST /auth/login -d "email=user@example.com&password=pass&projectId=PROJECT_ID"
 ```
+The Provider app needs the `startLogin` patch for this — see `provider-app-login.md`.
 
-### 6. Signing key warnings are critical
+### 5. Rate limiting on auth endpoints
 
-If you see "Generating temporary signing key" in server logs, it means:
-- Redis was flushed and the signing key was lost
-- Tokens issued before the flush are now invalid
-- Storage URLs (for binary resources) won't work correctly
-- The key will be regenerated on every restart until the server can persist it properly
+Medplum rate-limits auth endpoints (default: 160 requests/minute/IP). If you're testing login flows repeatedly, you may hit the rate limit and get confusing errors. Wait a minute and try again.
 
-**Fix**: Restart the server after Redis is clean, then re-login to get fresh tokens.
-
-### 7. Rate limiting on auth endpoints
-
-MedPlum rate-limits auth endpoints (default: 160 requests/minute/IP). If you're testing login flows repeatedly, you may hit the rate limit and get confusing errors. Wait a minute and try again.
-
-### 8. Docker Compose restart order matters
+### 6. Docker Compose restart order matters
 
 When restarting the full stack:
 ```bash
@@ -699,9 +523,9 @@ Set in Project settings (requires Super Admin):
 | "Generating temporary signing key" | Redis flush lost signing key | Restart server; re-login |
 | 403 Forbidden on resource writes | AccessPolicy too restrictive | Update AccessPolicy via API (not DB!) |
 | Provider app won't load | Wrong MEDPLUM_BASE_URL | Rebuild Provider app with correct URL |
-| Provider login "glitches and resets" | `/oauth2/` not proxied through nginx | Add `/oauth2/` location block to nginx config |
-| Provider login "User not found" (project-scoped) | `projectId` not included in login request | Patch `startLogin` in JS bundle to add `projectId:e.projectId??this.options.projectId` fallback |
-| Provider token exchange "Invalid client" | `MEDPLUM_CLIENT_ID` set with mismatched redirectUri | Remove `MEDPLUM_CLIENT_ID` (empty) or fix ClientApplication redirectUri |
+| Provider login "glitches and resets" | `/oauth2/` not proxied through nginx | Add `/oauth2/` location block to nginx config — see provider-app-login.md |
+| Provider login "User not found" (project-scoped) | `projectId` not included in login request | Patch `startLogin` in the JS bundle — see provider-app-login.md |
+| Provider token exchange "Invalid client" | `MEDPLUM_CLIENT_ID` set with mismatched redirectUri | Remove `MEDPLUM_CLIENT_ID` (empty) or fix ClientApplication redirectUri — see provider-app-login.md |
 | Can't create Secret resource | 400 Bad Request | Secrets may need special handling — check server config |
 | DoseSpot "Access Check Failed" | Expected — paid integration | Not available in self-hosted without license |
 | Invite email not sent | No SMTP configured | Use Force Set Password or /auth/setpassword |
